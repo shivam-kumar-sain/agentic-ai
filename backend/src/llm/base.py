@@ -14,6 +14,9 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+    # Provider-specific metadata that must be echoed back verbatim.
+    # Gemini 4/3 use this for thought signatures on function calls.
+    extra_content: dict[str, Any] | None = None
 
     def arguments_json(self) -> str:
         return json.dumps(self.arguments)

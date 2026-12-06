@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote_plus
 
 from pydantic import Field, model_validator
@@ -119,6 +119,9 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 60.0
     llm_max_retries: int = 2
     max_history_messages: int = 20
+    # Provider-specific fields merged into every chat request body.
+    # Example for DeepSeek: {"thinking": {"type": "disabled"}}
+    llm_extra_body: dict[str, Any] = Field(default_factory=dict)
 
     # ------------------------------------------------------------------
     # Embeddings / vector store / RAG

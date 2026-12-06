@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -68,8 +69,9 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             if message.tool_call_id:
                 item["tool_call_id"] = message.tool_call_id
             if message.tool_calls:
-                item["tool_calls"] = [
-                    {
+                serialized_calls: list[dict[str, Any]] = []
+                for call in message.tool_calls:
+                    serialized_call: dict[str, Any] = {
                         "id": call.id,
                         "type": "function",
                         "function": {
@@ -77,8 +79,10 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                             "arguments": call.arguments_json(),
                         },
                     }
-                    for call in message.tool_calls
-                ]
+                    if call.extra_content:
+                        serialized_call["extra_content"] = call.extra_content
+                    serialized_calls.append(serialized_call)
+                item["tool_calls"] = serialized_calls
             serialized.append(item)
         return serialized
 
@@ -106,18 +110,68 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if self._settings.llm_extra_body:
+            payload.update(self._settings.llm_extra_body)
         return payload
+
+    @staticmethod
+    def _retry_delay(response: httpx.Response, attempt: int) -> float:
+        """Honor provider rate-limit hints before falling back to backoff."""
+        retry_after = response.headers.get("retry-after")
+        if retry_after:
+            try:
+                return min(max(float(retry_after), 0.5), 60.0)
+            except ValueError:
+                pass
+        match = re.search(r"retry in ([\d.]+)s", response.text, re.IGNORECASE)
+        if match:
+            return min(max(float(match.group(1)), 0.5), 60.0)
+        return 0.5 * (2**attempt)
+
+    @staticmethod
+    def _parse_tool_calls(message: dict[str, Any]) -> list[ToolCall]:
+        tool_calls: list[ToolCall] = []
+        for call in message.get("tool_calls") or []:
+            function = call.get("function", {})
+            try:
+                arguments = json.loads(function.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                arguments = {}
+            tool_calls.append(
+                ToolCall(
+                    id=str(call.get("id", "")),
+                    name=str(function.get("name", "")),
+                    arguments=arguments if isinstance(arguments, dict) else {},
+                    extra_content=(
+                        call.get("extra_content")
+                        if isinstance(call.get("extra_content"), dict)
+                        else None
+                    ),
+                )
+            )
+        return tool_calls
 
     @staticmethod
     def _parse_error_body(body: str) -> str:
         try:
             parsed = json.loads(body)
+        except (json.JSONDecodeError, AttributeError):
+            return "provider error"
+
+        # Some OpenAI-compatible providers (e.g. Gemini) wrap the error in a
+        # single-item list instead of returning an object.
+        if isinstance(parsed, list) and parsed:
+            parsed = parsed[0]
+        if isinstance(parsed, dict):
             error = parsed.get("error")
             if isinstance(error, dict):
                 return str(error.get("message", "provider error"))
-            return str(error or "provider error")
-        except (json.JSONDecodeError, AttributeError):
-            return "provider error"
+            if error:
+                return str(error)
+            for key in ("message", "detail"):
+                if parsed.get(key):
+                    return str(parsed[key])
+        return "provider error"
 
     async def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self._base_url}/chat/completions"
@@ -135,7 +189,13 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 raise LLMProviderError("Unable to reach the language model provider") from exc
 
             if response.status_code in _RETRYABLE_STATUS and attempt < self._max_retries:
-                await asyncio.sleep(0.5 * (2**attempt))
+                delay = self._retry_delay(response, attempt)
+                logger.warning(
+                    "LLM provider returned %s; retrying in %.1fs",
+                    response.status_code,
+                    delay,
+                )
+                await asyncio.sleep(delay)
                 continue
             if response.status_code >= 400:
                 detail = self._parse_error_body(response.text)
@@ -175,20 +235,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMProviderError("LLM provider returned an invalid response") from exc
 
-        tool_calls: list[ToolCall] = []
-        for call in message.get("tool_calls") or []:
-            function = call.get("function", {})
-            try:
-                arguments = json.loads(function.get("arguments") or "{}")
-            except json.JSONDecodeError:
-                arguments = {}
-            tool_calls.append(
-                ToolCall(
-                    id=str(call.get("id", "")),
-                    name=str(function.get("name", "")),
-                    arguments=arguments if isinstance(arguments, dict) else {},
-                )
-            )
+        tool_calls = self._parse_tool_calls(message)
 
         usage_data = data.get("usage") or {}
         usage = LLMUsage(
